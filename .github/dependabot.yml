@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # Watch the Dockerfile base image. npm advisories already come from
+  # GitHub's default security alerts on the lockfile; nothing watched this.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    # The major is pinned to match the App Service runtime (NODE|22-lts), which
+    # is what production actually runs; this image only feeds the Smithery
+    # listing. Move both together, deliberately, not on a Dependabot PR.
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
