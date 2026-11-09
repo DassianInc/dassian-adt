@@ -6,3 +6,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # The major is pinned to match the App Service runtime (NODE|22-lts), which
+    # is what production actually runs; this image only feeds the Smithery
+    # listing. Move both together, deliberately, not on a Dependabot PR.
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
