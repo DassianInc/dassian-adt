@@ -450,9 +450,10 @@ export class SourceHandlers extends BaseHandler {
       }
     }
 
+    // A string replacement would expand $' $& $` $$ (e.g. ABAP '$'); a function inserts it verbatim.
     const newBody = replace_all
       ? methodBody.split(effectiveOld).join(new_string)
-      : methodBody.replace(effectiveOld, new_string);
+      : methodBody.replace(effectiveOld, () => new_string);
 
     // Restore the container's original line endings so the write is a one-method diff rather
     // than a whole-file reflow in the transport and version history.
