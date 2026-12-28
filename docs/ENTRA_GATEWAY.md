@@ -53,13 +53,22 @@ never touched, so the MCP handshake is unaffected:
 | Path | Gated? |
 |------|--------|
 | `GET /oauth/authorize` | **Yes** — redirects to Entra if no valid `ms_session` cookie |
+| `POST /oauth/authorize` (the SAP password form) | **Yes** — 403 without a valid `ms_session` cookie (since 2026-12-28) |
 | `GET /oauth/ms-callback` | No (the gate's own callback) |
 | `/` (MCP transport) | No — app enforces its own Bearer token |
 | `/health`, `/.well-known/*`, `/oauth/token`, `/oauth/register` | No |
 
-**Fail-open:** if `MS_GATE_ENABLED=true` but the gate is misconfigured (missing
-secret/tenant/client), it logs a warning and serves the SAP form **without** the
-gate — a config mistake can never lock users out.
+**Fail-closed (since 2026-12-28):** if `MS_GATE_ENABLED=true` but the gate is
+misconfigured (missing secret, tenant, client or `MS_SESSION_SECRET`),
+`/oauth/authorize` answers **503** and logs `[MS-GATE] enabled but misconfigured`.
+It used to fail open and serve the SAP form without the gate, which is the
+exposure the gate exists to prevent. To switch the gate off deliberately, set
+`MS_GATE_ENABLED=false`.
+
+**Before the gate:** `/oauth/authorize` also refuses, with a 400, a
+`redirect_uri` that isn't Claude's callback, a loopback address or listed in
+`MCP_EXTRA_REDIRECT_URIS`, and any request without an S256 PKCE challenge.
+`/oauth/token` requires the `code_verifier`. See `src/oauthPolicy.ts`.
 
 ## Entra app registration
 
@@ -114,10 +123,21 @@ az webapp config appsettings set -g rg-dsn-ai -n dassian-adt-mcp --settings \
 ```bash
 BASE="https://dassian-adt-mcp.azurewebsites.net"
 
+CB="https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback"
+CH="E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"   # RFC 7636 example challenge
+
 # Gated page → 302 to login.microsoftonline.com (browser request)
 curl -s -D - -o /dev/null -H "Accept: text/html" \
-  "$BASE/oauth/authorize?response_type=code&client_id=x&redirect_uri=https%3A%2F%2Fex.com%2Fcb&code_challenge=a&code_challenge_method=S256" \
+  "$BASE/oauth/authorize?response_type=code&client_id=x&redirect_uri=$CB&code_challenge=$CH&code_challenge_method=S256" \
   | grep -i '^location:'
+
+# Refused before the gate: unknown redirect → 400, no redirect
+curl -s -o /dev/null -w "evil redirect: %{http_code}\n" \
+  "$BASE/oauth/authorize?response_type=code&client_id=x&redirect_uri=https%3A%2F%2Fevil.example%2Fcb&code_challenge=$CH&code_challenge_method=S256"   # 400
+
+# The SAP password POST without a Microsoft session → 403
+curl -s -o /dev/null -w "password POST: %{http_code}\n" -X POST "$BASE/oauth/authorize" \
+  -d "username=X&password_DEV=x&redirect_uri=$CB&code_challenge=$CH&code_challenge_method=S256"   # 403
 
 # Machine endpoints stay anonymous
 curl -s -o /dev/null -w "health:  %{http_code}\n" "$BASE/health"            # 200
