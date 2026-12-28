@@ -35,6 +35,10 @@ import { BspHandlers }       from './handlers/BspHandlers.js';
 import { resolveSystemConfigs, AuthConfig } from './lib/auth.js';
 import { logToolError, extractRawResponse, recordRawHttpFailure, consumeRawHttpFailure } from './lib/logger.js';
 import { parseAdtError } from './lib/errors.js';
+import {
+  isAllowedRedirectUri, firstRefusedRedirect, parseExtraRedirects,
+  authorizePkceError, verifyPkceS256, gateDecision, redactQuery,
+} from './oauthPolicy.js';
 import type { BaseHandler } from './handlers/BaseHandler.js';
 
 config({ path: path.resolve(__dirname, '../.env') });
@@ -490,17 +494,23 @@ const RUNTIME_VERSIONS = {
 // SAP login form is shown. Unlike App Service Easy Auth, this is implemented in
 // the app so it preserves the MCP OAuth query string across the Entra round-trip
 // (the original /oauth/authorize?... params are carried in the signed `state`
-// and restored on callback). Only GET /oauth/authorize is gated — the machine
-// endpoints (/, /health, /.well-known, /oauth/token, /oauth/register) are never
-// touched, so the MCP handshake is unaffected.
+// and restored on callback). GET and POST /oauth/authorize are gated: the POST
+// takes SAP passwords, so it needs the same Microsoft sign-in as the form. The
+// machine endpoints (/, /health, /.well-known, /oauth/token, /oauth/register)
+// are never touched, so the MCP handshake is unaffected.
 //
 // Enable with MS_GATE_ENABLED=true plus:
 //   ENTRA_TENANT_ID, ENTRA_GATE_CLIENT_ID,
 //   ENTRA_GATE_CLIENT_SECRET (falls back to MICROSOFT_PROVIDER_AUTHENTICATION_SECRET),
 //   MS_SESSION_SECRET (random string used to sign the session cookie + state)
-// If enabled but misconfigured, the gate fails OPEN (serves the form) and logs,
-// so a config mistake can never lock users out.
+// If enabled but misconfigured, the gate fails CLOSED: /oauth/authorize answers
+// 503 and logs. It used to fail open and show the SAP form without the
+// Microsoft sign-in, which is the exposure the gate exists to prevent
+// (oauthPolicy.ts, gateDecision).
 const MS_GATE_ENABLED     = process.env.MS_GATE_ENABLED === 'true';
+// Exact https redirect URIs allowed beyond Claude's callbacks and loopback
+// (oauthPolicy.ts). Comma-separated; empty by default.
+const EXTRA_REDIRECTS     = parseExtraRedirects(process.env.MCP_EXTRA_REDIRECT_URIS);
 const ENTRA_TENANT_ID     = process.env.ENTRA_TENANT_ID     || '';
 const ENTRA_GATE_CLIENT_ID = process.env.ENTRA_GATE_CLIENT_ID || '';
 const ENTRA_GATE_SECRET   = process.env.ENTRA_GATE_CLIENT_SECRET || process.env.MICROSOFT_PROVIDER_AUTHENTICATION_SECRET || '';
@@ -596,14 +606,11 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function verifyPkce(verifier: string, challenge: string, method: string): boolean {
-  if (method === 'plain') return verifier === challenge;
-  if (method === 'S256') {
-    const encoded = createHash('sha256').update(verifier).digest()
-      .toString('base64').replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
-    return encoded === challenge;
-  }
-  return false;
+/** A plain page for a refused sign-in request. Deliberately NOT the SAP form. */
+function refusalHtml(message: string): string {
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Sign-in refused</title></head>`
+    + `<body style="font-family:-apple-system,sans-serif;padding:40px"><h2>Sign-in refused</h2>`
+    + `<p>${escHtml(message)}</p><p>Start the connection again from your MCP client.</p></body></html>`;
 }
 
 function buildLoginHtml(
@@ -757,17 +764,20 @@ async function runHttp() {
     // ── Health check (unauthenticated) ──────────────────────────────────────
     if (reqUrl.pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
+      // Anonymous, so it names no SAP systems (2026-12-28): the system list
+      // is in the SAP_SYSTEMS app setting for anyone with Azure access.
       res.end(JSON.stringify({
         status: 'ok', version: APP_VERSION, sessions: sessions.size, authMode,
-        systems: systemTemplates.map(t => t.id),
-        defaultSystem: defaultId || systemTemplates[0]?.id,
+        systemCount: systemTemplates.length,
         versions: RUNTIME_VERSIONS,
       }));
       return;
     }
 
     // Log all requests for OAuth debugging
-    console.error(`[REQ] ${req.method} ${reqUrl.pathname}${reqUrl.search || ''} | auth:${(req.headers['authorization']||'').slice(0,20)||'none'}`);
+    // Codes, state and PKCE values are redacted (oauthPolicy.ts, redactQuery):
+    // this line used to log Microsoft's authorization code on /oauth/ms-callback.
+    console.error(`[REQ] ${req.method} ${reqUrl.pathname}${redactQuery(reqUrl.search || '')} | auth:${(req.headers['authorization']||'').slice(0,20)||'none'}`);
 
     // ── OAuth: protected resource metadata ─────────────────────────────────
     if (reqUrl.pathname === '/.well-known/oauth-protected-resource') {
@@ -805,6 +815,16 @@ async function runHttp() {
       try { reg = ct.includes('application/json') ? JSON.parse(body) : Object.fromEntries(new URLSearchParams(body)); }
       catch { /* leave reg empty */ }
       const clientId = typeof reg.client_id === 'string' && reg.client_id ? reg.client_id : randomUUID();
+      const refused = firstRefusedRedirect(reg.redirect_uris, EXTRA_REDIRECTS);
+      if (refused !== null) {
+        console.error(`[DCR] refused client_id=${clientId} redirect_uri=${JSON.stringify(refused)}`);
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: 'invalid_redirect_uri', // RFC 7591 §3.2.2
+          error_description: 'redirect_uris must be the Claude connector callback or a loopback address.',
+        }));
+        return;
+      }
       console.error(`[DCR] register client_id=${clientId} redirect_uris=${JSON.stringify(reg.redirect_uris || [])}`);
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
@@ -863,15 +883,6 @@ async function runHttp() {
       // Microsoft Entra gate: require a Dassian sign-in before showing the SAP
       // form. The original OAuth query is carried through Entra in `state` and
       // restored on /oauth/ms-callback, so the MCP flow's params survive intact.
-      if (MS_GATE_ENABLED && !hasValidMsSession(req)) {
-        if (msGateConfigured()) {
-          const base = `https://${req.headers.host}`;
-          res.writeHead(302, { 'Location': entraAuthorizeUrl(base, reqUrl.search) });
-          res.end();
-          return;
-        }
-        console.error('[MS-GATE] enabled but misconfigured — serving SAP form without the Microsoft gate');
-      }
       const p = {
         clientId:            reqUrl.searchParams.get('client_id')             || '',
         redirectUri:         reqUrl.searchParams.get('redirect_uri')          || '',
@@ -879,6 +890,34 @@ async function runHttp() {
         codeChallenge:       reqUrl.searchParams.get('code_challenge')        || undefined,
         codeChallengeMethod: reqUrl.searchParams.get('code_challenge_method') || undefined,
       };
+      // Refuse a bad request BEFORE the Microsoft round-trip, so a phishing link
+      // never reaches a real sign-in page. Refused with a page, never redirected
+      // to the URI (RFC 6749 §4.1.2.1).
+      if (!isAllowedRedirectUri(p.redirectUri, EXTRA_REDIRECTS)) {
+        console.error(`[AUTH] refused redirect_uri=${JSON.stringify(p.redirectUri.slice(0, 200))} client_id=${p.clientId.slice(0, 80)}`);
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(refusalHtml('This sign-in request names a redirect address that is not allowed.'));
+        return;
+      }
+      const pkceErr = authorizePkceError(p.codeChallenge, p.codeChallengeMethod);
+      if (pkceErr) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(refusalHtml(pkceErr));
+        return;
+      }
+      const gate = gateDecision(MS_GATE_ENABLED, msGateConfigured(), hasValidMsSession(req));
+      if (gate === 'refuse-misconfigured') {
+        console.error('[MS-GATE] enabled but misconfigured — refusing /oauth/authorize (fails closed)');
+        res.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(refusalHtml('Sign-in is temporarily unavailable. Please contact IT.'));
+        return;
+      }
+      if (gate === 'sign-in') {
+        const base = `https://${req.headers.host}`;
+        res.writeHead(302, { 'Location': entraAuthorizeUrl(base, reqUrl.search) });
+        res.end();
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(buildLoginHtml(systemTemplates, p));
       return;
@@ -894,6 +933,31 @@ async function runHttp() {
       const codeChallenge      = form.get('code_challenge')        || undefined;
       const codeChallengeMethod = form.get('code_challenge_method') || undefined;
       const p = { clientId, redirectUri, state, codeChallenge, codeChallengeMethod };
+
+      // The same Microsoft gate as the form. This POST takes SAP passwords, so
+      // without it anyone on the internet could guess SAP passwords or lock SAP
+      // users out through it.
+      const gate = gateDecision(MS_GATE_ENABLED, msGateConfigured(), hasValidMsSession(req));
+      if (gate !== 'pass') {
+        console.error(`[AUTH] POST /oauth/authorize refused: ${gate}`);
+        res.writeHead(gate === 'refuse-misconfigured' ? 503 : 403, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(refusalHtml(gate === 'refuse-misconfigured'
+          ? 'Sign-in is temporarily unavailable. Please contact IT.'
+          : 'Your Microsoft sign-in has expired or is missing.'));
+        return;
+      }
+      if (!isAllowedRedirectUri(redirectUri, EXTRA_REDIRECTS)) {
+        console.error(`[AUTH] refused redirect_uri=${JSON.stringify(redirectUri.slice(0, 200))} on POST`);
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(refusalHtml('This sign-in request names a redirect address that is not allowed.'));
+        return;
+      }
+      const pkceErr = authorizePkceError(codeChallenge, codeChallengeMethod);
+      if (pkceErr) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(refusalHtml(pkceErr));
+        return;
+      }
 
       // Validate redirect_uri up front. `new URL('')` throws, and because this
       // handler is async that becomes an unhandled rejection which crashes the
@@ -978,13 +1042,14 @@ window.location.href = ${callbackUrlJs};
         return;
       }
 
-      if (pending.codeChallenge && codeVerifier) {
-        if (!verifyPkce(codeVerifier, pending.codeChallenge, pending.codeChallengeMethod || 'plain')) {
-          pendingCodes.delete(code);
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'PKCE verification failed.' }));
-          return;
-        }
+      // PKCE is required: a missing verifier fails like a wrong one. It used to
+      // be skipped when the verifier was left out, which made it optional for
+      // anyone holding a stolen code.
+      if (!verifyPkceS256(codeVerifier, pending.codeChallenge)) {
+        pendingCodes.delete(code);
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'PKCE verification failed or code_verifier missing.' }));
+        return;
       }
 
       pendingCodes.delete(code);

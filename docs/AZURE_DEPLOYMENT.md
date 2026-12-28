@@ -160,8 +160,9 @@ meanings.
 
 The App Service must be able to reach the SAP ADT endpoints on port **44300**
 (hosts under `*.dassian.org` and `*.dassian.azure`). The authoritative list of
-systems and URLs lives in the `SAP_SYSTEMS` app setting; `/health` returns the
-current system ids. If SAP presents self-signed certificates, set
+systems and URLs lives in the `SAP_SYSTEMS` app setting. `/health` returns only
+the system count (`systemCount`); it stopped naming the systems on 2026-12-28,
+because it's anonymous. If SAP presents self-signed certificates, set
 `NODE_TLS_REJECT_UNAUTHORIZED=0` as an app setting.
 
 ## Self-hosting (non-App-Service)
